@@ -3569,7 +3569,7 @@ async def community_cmd(update, context):
         "━━━━━━━━━━━━━━━━━━\n"
         "/monprofil — tes infos\n"
         "/rep — réputation, messages et pièces\n"
-        "/animequiz — quiz anime à chaque heure pile (en privé : /animequiz on · jouer tout de suite : /animequiz)\n"
+        "/animequiz — infos sur le quiz anime (dans les groupes)\n"
         "/classement — classement du jour et de la semaine\n"
         "/shop — boutique\n"
         "/missions — missions\n"
@@ -5068,11 +5068,16 @@ async def unpin_cmd(update, context):
 # ============================================================
 AQ_ROUND_SECONDS = 600        # 10 minutes pour répondre
 AQ_INTERVAL_SECONDS = 3600    # une manche à chaque heure PILE (12:00, 13:00, 14:00...)
-AQ_SLOT_GRACE = 600           # si le bot était arrêté à l'heure pile, rattrapage possible pendant 10 min
+AQ_SLOT_GRACE = AQ_INTERVAL_SECONDS   # bot endormi/arrêté à l'heure pile : le quiz part dès qu'il se réveille (même en retard), une seule fois par heure
+AQ_PRELAUNCH = 30             # la question est préparée 30 s avant l'heure pour sortir exactement à l'heure pile
+AQ_COUNTDOWN_LEAD = 5.5       # le compte à rebours démarre 5,5 s avant l'heure et se termine pile dessus
 AQ_HINT2_AT = 180             # indice 2 (+ série) après 3 min
 AQ_HINT3_AT = 360             # indice 3 (+ lettres) après 6 min
-AQ_MAX_POINTS = 10            # réponse immédiate = maximum 10 points
-AQ_MIN_POINTS = 1             # réponse dans la dernière seconde
+AQ_MAX_POINTS = 10            # 10 points seulement si on répond en quelques secondes
+AQ_MIN_POINTS = 1             # 1 point à partir de 5 minutes
+AQ_FULL_POINTS_SECONDS = 10   # jusqu'à 10 s : 10 points
+AQ_MIN_POINTS_AT = 300        # à partir de 5 min : 1 point (jusqu'à la fin de la manche)
+AQ_RETRY_COOLDOWN = 10        # après une mauvaise réponse : 10 s d'attente avant de réessayer
 AQ_FIRST_BONUS = 0            # pas de bonus : 10 points est le plafond
 AQ_MAX_IDLE_ROUNDS = 12       # pause auto après 12 manches sans aucun joueur
 AQ_TZ = ZoneInfo("Africa/Brazzaville")
@@ -5080,7 +5085,7 @@ AQ_TZ = ZoneInfo("Africa/Brazzaville")
 # --- API des questions (Jikan = API gratuite de MyAnimeList, sans clé) ---
 AQ_API_BASE = "https://api.jikan.moe/v4"
 AQ_API_ENABLED = os.getenv("ANIME_QUIZ_API", "1").strip().lower() not in ("0", "false", "no", "off")
-AQ_API_TOP_PAGES = 20         # on pioche parmi les ~500 personnages les plus populaires
+AQ_API_TOP_PAGES = 40         # on pioche parmi les ~1000 personnages les plus populaires (≈ 41 jours sans répétition)
 AQ_API_PAGE_SIZE = 25
 AQ_API_MIN_GAP = 0.8          # Jikan limite à 3 requêtes/seconde et 60/minute
 
@@ -5571,7 +5576,7 @@ async def aq_fetch_api_question(recent):
     """Tire un personnage populaire + son anime depuis l'API. Retourne None si rien d'utilisable."""
     if not AQ_API_ENABLED:
         return None
-    for _ in range(3):
+    for _ in range(8):
         items = await aq_api_top_page(random.randint(1, AQ_API_TOP_PAGES))
         pool = [c for c in items if f"mal_{c['mal_id']}" not in recent and aq_api_image(c)]
         if not pool:
@@ -5651,10 +5656,24 @@ def aq_mask(name):
 
 
 def aq_points(elapsed, first):
-    """10 pts max si instantané, 1 pt à la fin des 10 minutes (dégressif). Aucun bonus : 10 est le plafond."""
-    frac = min(1.0, max(0.0, elapsed / AQ_ROUND_SECONDS))
-    pts = round(AQ_MAX_POINTS - (AQ_MAX_POINTS - AQ_MIN_POINTS) * frac)
+    """10 pts jusqu'à 10 s, puis baisse régulière jusqu'à 1 pt à 5 min ; 1 pt ensuite. Aucun bonus."""
+    if elapsed <= AQ_FULL_POINTS_SECONDS:
+        pts = AQ_MAX_POINTS
+    elif elapsed >= AQ_MIN_POINTS_AT:
+        pts = AQ_MIN_POINTS
+    else:
+        frac = (elapsed - AQ_FULL_POINTS_SECONDS) / (AQ_MIN_POINTS_AT - AQ_FULL_POINTS_SECONDS)
+        pts = int(AQ_MAX_POINTS - (AQ_MAX_POINTS - AQ_MIN_POINTS) * frac)   # arrondi vers le bas : 10 pts = quelques secondes seulement
     return pts + (AQ_FIRST_BONUS if first else 0)
+
+
+def aq_cooldown_left(rd, user_id):
+    """Secondes restantes avant que ce joueur puisse retenter sa chance (0 = il peut jouer)."""
+    return max(0.0, rd.get("cooldown", {}).get(user_id, 0.0) - time.time())
+
+
+def aq_start_cooldown(rd, user_id):
+    rd.setdefault("cooldown", {})[user_id] = time.time() + AQ_RETRY_COOLDOWN
 
 
 def aq_fmt_elapsed(sec):
@@ -5675,7 +5694,7 @@ except Exception as _qc_exc:         # le quiz marche quand même (en texte) si 
     log.warning("quiz_cards indisponible, quiz en mode texte: %s", _qc_exc)
 
 AQ_SINGLE_WINNER = True       # une seule bonne réponse : le premier qui trouve gagne et la manche s'arrête
-AQ_POST_BOARD = True          # affiche le top 10 (image) dans le groupe à la fin de chaque manche
+AQ_POST_BOARD = False         # plus de classement automatique à la fin d'une manche (il reste disponible avec /classement)
 AQ_PROGRESS_EVERY = 15        # le minuteur de la question se met à jour toutes les 15 s
 AQ_BOARD_PAGE = 15            # joueurs par page dans le classement complet (privé)
 AQ_LAUNCH_COUNTDOWN = True    # petit compte à rebours animé avant chaque question de groupe
@@ -5718,7 +5737,7 @@ def anime_quiz_init_db():
             status TEXT DEFAULT 'open',
             payload TEXT DEFAULT ''
         )""",
-        # points = 0 : le joueur a cliqué sur une mauvaise réponse (un seul essai par manche).
+        # points = 0 : le joueur s'est trompé (il peut réessayer après 10 s ; sa bonne réponse remplace cette ligne).
         """CREATE TABLE IF NOT EXISTS aq_answers(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             round_id INTEGER,
@@ -5828,19 +5847,40 @@ def aq_get_settings(chat_id):
     return row
 
 
+_AQ_GLOBAL_RECENT = {}      # clé -> heure : questions données très récemment à n'importe quel groupe
+
+
 def aq_recent_keys(chat_id):
+    """Questions à exclure : TOUT ce que ce groupe a déjà eu (jamais de répétition)
+    + ce que les autres groupes viennent de recevoir (pas la même question en même temps)."""
     con = db()
-    limit = min(40, max(0, len(AQ_LOCAL_QUESTIONS) - 10))
-    recent = {r[0] for r in con.execute(
-        "SELECT char_key FROM aq_rounds WHERE chat_id=? ORDER BY id DESC LIMIT ?", (chat_id, limit)
+    used = {r[0] for r in con.execute(
+        "SELECT DISTINCT char_key FROM aq_rounds WHERE chat_id=? AND COALESCE(status,'')<>'failed'", (chat_id,)
     ).fetchall()}
     con.close()
-    return recent
+    now_ts = time.time()
+    for k, t in list(_AQ_GLOBAL_RECENT.items()):
+        if now_ts - t > 900:
+            _AQ_GLOBAL_RECENT.pop(k, None)
+    return used | set(_AQ_GLOBAL_RECENT)
 
 
-def aq_pick_local(recent):
-    pool = [c for c in AQ_LOCAL_QUESTIONS if c["key"] not in recent] or AQ_LOCAL_QUESTIONS
-    return random.choice(pool)
+def aq_pick_local(chat_id, recent):
+    pool = [c for c in AQ_LOCAL_QUESTIONS if c["key"] not in recent]
+    if pool:
+        return random.choice(pool)
+    # Tout a déjà été posé dans ce groupe : on repart de la question la plus ancienne.
+    con = db()
+    rows = con.execute(
+        "SELECT char_key, MAX(id) AS last_id FROM aq_rounds WHERE chat_id=? AND COALESCE(status,'')<>'failed' "
+        "GROUP BY char_key ORDER BY last_id ASC", (chat_id,)
+    ).fetchall()
+    con.close()
+    by_key = {c["key"]: c for c in AQ_LOCAL_QUESTIONS}
+    for k, _last in rows:
+        if k in by_key and k not in _AQ_GLOBAL_RECENT:
+            return by_key[k]
+    return random.choice(AQ_LOCAL_QUESTIONS)
 
 
 async def aq_pool_task():
@@ -5863,20 +5903,22 @@ async def aq_pool_task():
 
 
 async def aq_pick_question(chat_id):
-    """Question depuis le pool API ; si vide, API directe ; si en panne, liste locale."""
+    """Question depuis le pool API ; si vide, API directe ; si en panne, liste locale. Jamais deux fois la même dans un groupe."""
     recent = aq_recent_keys(chat_id)
     ready = [q for q in _AQ_POOL if q["key"] not in recent]
+    q = None
     if ready:
         q = random.choice(ready)
         _AQ_POOL.remove(q)
-        return q
-    try:
-        q = await aq_fetch_api_question(recent)
-        if q:
-            return q
-    except Exception as exc:
-        log.warning("Anime quiz: API indisponible, liste locale utilisée (%s)", exc)
-    return aq_pick_local(recent)
+    else:
+        try:
+            q = await aq_fetch_api_question(recent)
+        except Exception as exc:
+            log.warning("Anime quiz: API indisponible, liste locale utilisée (%s)", exc)
+    if not q:
+        q = aq_pick_local(chat_id, recent)
+    _AQ_GLOBAL_RECENT[q["key"]] = time.time()
+    return q
 
 
 # ------------------------------------------------------------
@@ -5886,11 +5928,12 @@ def aq_html(s):
     return html_lib.escape(str(s or ""))
 
 
-def aq_pick_type(forced=None):
+def aq_pick_type(forced=None, slot_ts=None):
     """anime = 4 boutons · perso = on écrit le nom. Alternance automatique d'heure en heure."""
     if forced in ("anime", "perso"):
         return forced
-    return "anime" if (int(time.time()) // AQ_INTERVAL_SECONDS) % 2 == 0 else "perso"
+    base = slot_ts if slot_ts else time.time()
+    return "anime" if (int(base) // AQ_INTERVAL_SECONDS) % 2 == 0 else "perso"
 
 
 def aq_choice_label(char):
@@ -6021,7 +6064,7 @@ def aq_caption(rd, elapsed=None):
     pts = aq_points(min(elapsed, AQ_ROUND_SECONDS), False)
     if char.get("qtype") == "anime":
         head = "🎌 <b>QUIZ ANIME</b>\n❓ De quel <b>anime</b> vient ce personnage ?"
-        todo = "👇 Choisis avec les boutons — <b>un seul essai</b> !"
+        todo = f"👇 Choisis avec les boutons — raté ? Réessaie après <b>{AQ_RETRY_COOLDOWN} secondes</b> !"
     else:
         head = "🎌 <b>QUIZ ANIME</b>\n❓ Quel est le <b>nom de ce personnage</b> ?"
         todo = "✍️ Écris son nom " + ("dans le groupe (ou réponds à ce message)" if rd["chat_id"] < 0 else "ici") + " !"
@@ -6343,13 +6386,13 @@ async def aq_open_full_board(update, context, code):
 # ------------------------------------------------------------
 # Manche : lancement (compte à rebours + affiche), indices, fin
 # ------------------------------------------------------------
-async def anime_quiz_start_round(bot, chat_id, qtype=None):
-    """Lance une manche. Retourne True si elle a bien démarré."""
+async def anime_quiz_start_round(bot, chat_id, qtype=None, slot_ts=None):
+    """Lance une manche (pile à slot_ts si fourni). Retourne True si elle a bien démarré."""
     if chat_id in _AQ_ACTIVE or chat_id in _AQ_STARTING:
         return False
     _AQ_STARTING.add(chat_id)   # la préparation prend du temps : on évite un double démarrage
     try:
-        return await _anime_quiz_start_round_inner(bot, chat_id, qtype)
+        return await _anime_quiz_start_round_inner(bot, chat_id, qtype, slot_ts)
     finally:
         _AQ_STARTING.discard(chat_id)
 
@@ -6367,22 +6410,46 @@ async def _aq_countdown(bot, chat_id):
         return None
 
 
-async def _anime_quiz_start_round_inner(bot, chat_id, qtype=None):
+async def _aq_prepare(chat_id, qtype, slot_ts):
+    """Choisit la question et fabrique l'affiche (au plus 8 groupes à la fois)."""
+    global _AQ_START_GATE
+    if _AQ_START_GATE is None:
+        _AQ_START_GATE = asyncio.Semaphore(8)
+    async with _AQ_START_GATE:
+        char = dict(await aq_pick_question(chat_id))
+        char["qtype"] = aq_pick_type(qtype, slot_ts)
+        if char["qtype"] == "anime":
+            char["choices"], char["correct_idx"] = aq_build_choices(char)
+        else:
+            char["name_aliases"] = aq_name_aliases(char)
+        card = await aq_make_card(char)
+    return char, card
+
+
+async def _anime_quiz_start_round_inner(bot, chat_id, qtype=None, slot_ts=None):
     if chat_id in _AQ_ACTIVE:
         return False
-    char = dict(await aq_pick_question(chat_id))
-    char["qtype"] = aq_pick_type(qtype)
-    if char["qtype"] == "anime":
-        char["choices"], char["correct_idx"] = aq_build_choices(char)
-    else:
-        char["name_aliases"] = aq_name_aliases(char)
-    card_task = asyncio.create_task(aq_make_card(char))      # l'affiche se prépare pendant le compte à rebours
+    prep = asyncio.create_task(_aq_prepare(chat_id, qtype, slot_ts))   # prêt avant l'heure pile
     countdown = None
-    if AQ_LAUNCH_COUNTDOWN and chat_id < 0:
-        countdown = await _aq_countdown(bot, chat_id)
-    card = await card_task
+    try:
+        if slot_ts:
+            # le compte à rebours est calé pour se terminer exactement à l'heure pile
+            await asyncio.sleep(max(0.0, slot_ts - AQ_COUNTDOWN_LEAD - time.time()))
+        if AQ_LAUNCH_COUNTDOWN and chat_id < 0:
+            countdown = await _aq_countdown(bot, chat_id)
+        char, card = await prep
+        if slot_ts:
+            await asyncio.sleep(max(0.0, min(slot_ts - time.time(), 10.0)))
+    except BaseException:
+        prep.cancel()
+        if countdown is not None:
+            try:
+                await countdown.delete()
+            except Exception:
+                pass
+        raise
 
-    started = time.time()
+    started = max(time.time(), float(slot_ts or 0))
     con = db()
     con.execute(
         "INSERT INTO aq_rounds(chat_id,char_key,started_at,ends_at,hint_stage,status,payload) VALUES(?,?,?,?,?,?,?)",
@@ -6544,23 +6611,14 @@ async def anime_quiz_finish(bot, chat_id):
         except Exception:
             pass
 
-    # 3) classement : top 10 en image dans le groupe, texte court en privé
+    # 3) pas de classement automatique en fin de manche (disponible à la demande avec /classement)
     try:
-        if chat_id < 0 and AQ_POST_BOARD and rows:
-            await aq_send_board(bot, chat_id, chat_id, "week")
-        elif chat_id > 0:
-            day, week = aq_day_week_keys()
-            await safe_send_message(
-                bot, chat_id,
-                f"📅 Classement du jour :\n{aq_format_board(aq_leaderboard(chat_id, 'day', day, 5))}\n\n"
-                + ("Personne ne répond : je mets les quiz automatiques en pause. /animequiz on pour les relancer."
-                   if paused else "Pour rejouer maintenant : /animequiz · Quiz à chaque heure pile : /animequiz on"))
         if chat_id < 0 and paused:
             await safe_send_message(
                 bot, chat_id,
                 "Personne ne joue : je mets le quiz en pause. Un admin peut le relancer avec /animequiz on")
     except Exception as exc:
-        log.warning("Anime quiz board failed in %s: %s", chat_id, exc)
+        log.warning("Anime quiz pause notice failed in %s: %s", chat_id, exc)
 
 
 async def anime_quiz_restore_active(bot):
@@ -6608,16 +6666,24 @@ async def anime_quiz_restore_active(bot):
 _AQ_START_GATE = None
 
 
-async def _aq_start_limited(bot, chat_id):
-    """Au plus 5 lancements à la fois (affiche + compte à rebours), sans bloquer la boucle principale."""
-    global _AQ_START_GATE
-    if _AQ_START_GATE is None:
-        _AQ_START_GATE = asyncio.Semaphore(5)
-    async with _AQ_START_GATE:
-        try:
-            await anime_quiz_start_round(bot, chat_id)
-        except Exception:
-            log.exception("Anime quiz start %s", chat_id)
+def aq_slot_target(ts, last):
+    """Heure pile (timestamp) à laquelle une manche doit partir maintenant, ou None."""
+    last = float(last or 0)
+    slot = (int(ts) // AQ_INTERVAL_SECONDS) * AQ_INTERVAL_SECONDS
+    nxt = slot + AQ_INTERVAL_SECONDS
+    if (ts - slot) <= AQ_SLOT_GRACE and last < slot:
+        return slot            # on vient de passer l'heure pile (rattrapage de 1 min max)
+    if (nxt - ts) <= AQ_PRELAUNCH and last < nxt:
+        return nxt             # préparation : la question sortira exactement à l'heure suivante
+    return None
+
+
+async def _aq_start_limited(bot, chat_id, slot_ts=None):
+    """Lance la manche d'un groupe en tâche de fond (la préparation est limitée dans _aq_prepare)."""
+    try:
+        await anime_quiz_start_round(bot, chat_id, None, slot_ts)
+    except Exception:
+        log.exception("Anime quiz start %s", chat_id)
 
 
 async def anime_quiz_tick(app):
@@ -6652,8 +6718,6 @@ async def anime_quiz_tick(app):
     settings = {r[0]: (r[1], r[2]) for r in con.execute(
         "SELECT chat_id,enabled,last_round_at FROM aq_settings").fetchall()}
     con.close()
-    slot = (int(ts) // AQ_INTERVAL_SECONDS) * AQ_INTERVAL_SECONDS
-    in_window = (ts - slot) <= AQ_SLOT_GRACE
     targets = list(groups)   # quiz : groupes uniquement
     for cid in targets:
         if cid in _AQ_ACTIVE:
@@ -6663,9 +6727,12 @@ async def anime_quiz_tick(app):
             aq_ensure_settings(cid)
             continue
         enabled, last = st
-        if enabled and in_window and float(last or 0) < slot and cid not in _AQ_STARTING:
+        if not enabled or cid in _AQ_STARTING:
+            continue
+        target = aq_slot_target(ts, last)
+        if target is not None:
             # En tâche de fond : démarrer 60 groupes l'un après l'autre bloquerait tous les minuteurs.
-            _t = asyncio.create_task(_aq_start_limited(app.bot, cid))
+            _t = asyncio.create_task(_aq_start_limited(app.bot, cid, target))
             _BG_TASKS.add(_t)
             _t.add_done_callback(_BG_TASKS.discard)
 
@@ -6692,7 +6759,7 @@ async def anime_quiz_loop(app):
             raise
         except Exception:
             log.exception("Anime quiz loop")
-        await asyncio.sleep(15)
+        await asyncio.sleep(15 - (time.time() % 15) + 0.05)   # ticks alignés : 00, 15, 30, 45 s
 
 
 # ------------------------------------------------------------
@@ -6702,11 +6769,22 @@ def _aq_save_answer(rd, chat_id, user, pts, elapsed):
     day, week = aq_day_week_keys()
     try:
         con = db()
-        con.execute(
-            "INSERT INTO aq_answers(round_id,chat_id,user_id,name,points,elapsed,day_key,week_key,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
-            (rd["round_id"], chat_id, user.id, display_name(user), pts, elapsed, day, week, now()),
-        )
+        row = con.execute(
+            "SELECT points FROM aq_answers WHERE round_id=? AND user_id=?", (rd["round_id"], user.id)
+        ).fetchone()
+        if row is None:
+            con.execute(
+                "INSERT INTO aq_answers(round_id,chat_id,user_id,name,points,elapsed,day_key,week_key,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (rd["round_id"], chat_id, user.id, display_name(user), pts, elapsed, day, week, now()),
+            )
+        elif pts > 0 and int(row[0] or 0) == 0:
+            # il s'était trompé avant : sa bonne réponse remplace la ligne à 0 point
+            con.execute(
+                "UPDATE aq_answers SET name=?, points=?, elapsed=?, day_key=?, week_key=?, created_at=? "
+                "WHERE round_id=? AND user_id=?",
+                (display_name(user), pts, elapsed, day, week, now(), rd["round_id"], user.id),
+            )
         con.commit()
         con.close()
     except Exception as exc:
@@ -6725,6 +6803,10 @@ async def anime_quiz_check_answer(update, context):
     names = rd["char"].get("name_aliases") or []
     if elapsed > AQ_ROUND_SECONDS or not (aq_match(msg.text, names) or aq_fuzzy(msg.text, names)):
         return False
+    if aq_cooldown_left(rd, user.id) > 0:       # mauvaise réponse récente : il doit attendre 10 s
+        _AQ_HANDLED.add((chat.id, msg.message_id))
+        await _aq_react(msg, "🥱")
+        return True
     return await _aq_award_text_win(update, context, rd, elapsed)
 
 
@@ -6804,12 +6886,20 @@ async def aq_handle_quiz_reply(update, context):
         return True
 
     if not current:
-        return await _late("⌛ Cette manche est terminée. /animequiz pour en lancer une autre 🎌")
+        return await _late("⌛ Cette manche est terminée. Le prochain quiz arrive bientôt 🎌")
     if AQ_SINGLE_WINNER and rd["n_correct"] > 0:
         return await _late("🏆 Quelqu'un a déjà trouvé la bonne réponse, la manche est terminée !")
     elapsed = time.time() - rd["started_at"]
     if elapsed > AQ_ROUND_SECONDS:
         return await _late("⌛ Temps écoulé !")
+
+    if aq_cooldown_left(rd, user.id) > 0:       # mauvaise réponse récente : il doit attendre 10 s
+        _AQ_HANDLED.add((chat.id, msg.message_id))
+        if private:
+            await safe_reply(msg, f"⏳ Attends encore {int(aq_cooldown_left(rd, user.id)) + 1} s avant de réessayer.")
+        else:
+            await _aq_react(msg, "🥱")
+        return True
 
     char = rd["char"]
     text = msg.text
@@ -6821,15 +6911,14 @@ async def aq_handle_quiz_reply(update, context):
             if await _aq_award_text_win(update, context, rd, elapsed):
                 return True
             return await _late("🏆 Quelqu'un a déjà trouvé la bonne réponse, la manche est terminée !")
+        aq_start_cooldown(rd, user.id)
         if private:
-            await safe_reply(msg, "❌ Ce n'est pas ça, réessaie ! (/animequiz stop pour abandonner)")
+            await safe_reply(msg, "❌ Ce n'est pas ça, réessaie dans 10 secondes ! (/animequiz stop pour abandonner)")
         else:
             await _aq_react(msg, "👎")
         return True
 
     # ---- Quiz « anime » : 4 boutons, mais on peut aussi répondre en écrivant le titre ----
-    if user.id in rd["tried"]:
-        return await _late("Tu as déjà joué cette manche 😉 (un seul essai)")
     labels = list(char.get("choices") or [])
     good_idx = char.get("correct_idx")
     right = aq_match(text, char.get("aliases") or []) or aq_fuzzy(text, char.get("aliases") or [])
@@ -6842,8 +6931,9 @@ async def aq_handle_quiz_reply(update, context):
             return True
         return await _late("🏆 Quelqu'un a déjà trouvé la bonne réponse, la manche est terminée !")
     if wrong_hit:
-        # Il a clairement choisi une mauvaise réponse : son seul essai est consommé.
+        # Il a clairement choisi une mauvaise réponse : il pourra réessayer après 10 secondes.
         rd["tried"].add(user.id)
+        aq_start_cooldown(rd, user.id)
         _AQ_HANDLED.add((chat.id, msg.message_id))
         _aq_save_answer(rd, chat.id, user, 0, elapsed)
         if private:
@@ -6858,7 +6948,7 @@ async def aq_handle_quiz_reply(update, context):
     nudged = rd.setdefault("nudged", set())
     if user.id not in nudged:
         nudged.add(user.id)
-        await safe_reply(msg, "👇 Réponds avec les boutons, ou écris le titre de l'anime. Un seul essai !")
+        await safe_reply(msg, "👇 Réponds avec les boutons, ou écris le titre de l'anime. Raté ? Tu peux réessayer après 10 secondes.")
     else:
         await _aq_react(msg, "🤔")
     return True
@@ -6907,12 +6997,20 @@ async def _aq_on_vote(update, context, round_id, idx):
     if AQ_SINGLE_WINNER and rd["n_correct"] > 0:
         await q.answer("🏆 Quelqu'un a déjà trouvé la bonne réponse !", show_alert=True)
         return
-    if user.id in rd["tried"]:
-        await q.answer("Tu as déjà joué cette manche 😉 (un seul essai)", show_alert=True)
+    wait = aq_cooldown_left(rd, user.id)
+    if wait > 0:
+        await q.answer(f"⏳ Attends encore {int(wait) + 1} s avant de réessayer.", show_alert=False)
+        return
+    wrong_set = rd.setdefault("wrong", {}).setdefault(user.id, set())
+    if idx in wrong_set:
+        await q.answer("Tu as déjà essayé cette réponse 😉", show_alert=False)
         return
     # Avant tout await : un double-clic ne peut pas compter deux fois.
     rd["tried"].add(user.id)
     correct = idx == rd["char"].get("correct_idx")
+    if not correct:
+        wrong_set.add(idx)
+        aq_start_cooldown(rd, user.id)
     first = correct and rd["n_correct"] == 0
     pts = 0
     if correct:
@@ -6924,7 +7022,7 @@ async def _aq_on_vote(update, context, round_id, idx):
         await q.answer(f"✅ BONNE RÉPONSE !\n+{pts} points" + (" 🥇 Tu es le premier !" if first else "")
                        + f"\n⏱️ {aq_fmt_elapsed(elapsed)}", show_alert=True)
     else:
-        await q.answer("❌ Raté ! Ce n'est pas la bonne réponse.\nRéponse révélée à la fin de la manche…", show_alert=True)
+        await q.answer(f"❌ Raté ! Ce n'est pas la bonne réponse.\n⏳ Tu peux réessayer dans {AQ_RETRY_COOLDOWN} secondes.", show_alert=True)
     if not is_group(chat) or (AQ_SINGLE_WINNER and correct):
         await anime_quiz_finish(context.bot, chat.id)      # solo ou gagnant unique : on révèle tout de suite
     elif time.time() - rd.get("last_edit", 0) > 8:
@@ -6980,8 +7078,6 @@ async def _aq_on_full_page(update, context, pcode, scode, page):
 async def animequiz_cmd(update, context):
     chat, msg = update.effective_chat, update.effective_message
     args = [a.lower() for a in (context.args or [])]
-    forced = next((a for a in args if a in ("anime", "perso", "personnage")), None)
-    forced = "perso" if forced == "personnage" else forced
     arg = next((a for a in args if a not in ("anime", "perso", "personnage")), "")
     if not is_group(chat):
         # Le quiz anime fonctionne uniquement dans les groupes.
@@ -6992,7 +7088,7 @@ async def animequiz_cmd(update, context):
                               "Ajoute-moi dans ton groupe pour jouer avec tout le monde !", reply_markup=kb)
         return
     arg = arg or "status"
-    if arg in ("on", "off", "now"):
+    if arg in ("on", "off"):
         if not await user_is_chat_admin(update, context):
             await safe_reply(msg, "Seuls les admins du groupe peuvent faire ça.")
             return
@@ -7009,12 +7105,6 @@ async def animequiz_cmd(update, context):
             con.execute("UPDATE aq_settings SET enabled=0 WHERE chat_id=?", (chat.id,))
             con.commit(); con.close()
             await safe_reply(msg, "⛔ Quiz anime désactivé pour ce groupe. /animequiz on pour le relancer.")
-        else:
-            con.commit(); con.close()
-            if chat.id in _AQ_ACTIVE:
-                await safe_reply(msg, "Une manche est déjà en cours.")
-            elif not await anime_quiz_start_round(context.bot, chat.id, forced):
-                await safe_reply(msg, "Je n'ai pas pu lancer la manche ici.")
         return
 
     aq_ensure_settings(chat.id)
@@ -7031,14 +7121,15 @@ async def animequiz_cmd(update, context):
         msg,
         "🎌 QUIZ ANIME\n\n"
         "Une manche à chaque heure pile, en alternance :\n"
-        "🔘 Quiz ANIME : je montre un personnage, tu choisis le bon anime avec les boutons (1 seul essai).\n"
+        "🔘 Quiz ANIME : je montre un personnage, tu choisis le bon anime avec les boutons (raté ? réessaie après 10 secondes).\n"
         "✍️ Quiz PERSONNAGE : tu écris son nom dans le groupe.\n\n"
         f"🏆 Une seule bonne réponse : le premier qui trouve gagne et la manche s'arrête.\n"
         f"💬 Répondre au message du quiz (reply) compte comme une réponse.\n⏱️ 10 minutes maximum, indices à 3 et 6 minutes.\n"
-        f"🎯 {AQ_MAX_POINTS} points maximum pour une réponse immédiate, jusqu'à {AQ_MIN_POINTS} à la fin : la rapidité compte !\n\n"
+        f"🎯 {AQ_MAX_POINTS} points si tu réponds en moins de {AQ_FULL_POINTS_SECONDS} secondes, puis ça baisse jusqu'à {AQ_MIN_POINTS} point à partir de 5 minutes : la rapidité compte !\n"
+        f"⏳ Mauvaise réponse : attends {AQ_RETRY_COOLDOWN} secondes avant de réessayer.\n\n"
         f"{status}\n\n"
         "📊 /classement — top 10 du groupe (le classement complet s'ouvre en privé)\n"
-        "🛠️ Admins : /animequiz on | off | now [anime|perso]",
+        "🛠️ Admins : /animequiz on | off",
     )
 
 
